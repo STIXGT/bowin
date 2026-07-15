@@ -22,6 +22,20 @@ const CONTEXTS = [
     description:
       "Interpretación y presencia: afinación percibida, emoción y dominio del escenario.",
   },
+  {
+    id: "profesor",
+    emoji: "🧑‍🏫",
+    title: "Profesor",
+    description:
+      "Clases y lecciones: claridad didáctica, ejemplos, ritmo para tomar notas y conexión con estudiantes.",
+  },
+  {
+    id: "creador",
+    emoji: "🎬",
+    title: "Creador de contenido",
+    description:
+      "Videos para redes: gancho de los primeros segundos, energía, retención y llamado a la acción.",
+  },
 ] as const;
 
 export default function Home() {
@@ -65,7 +79,7 @@ export default function Home() {
         <h2 className="pb-6 text-center text-sm font-medium uppercase tracking-wide text-ink-soft">
           Elige el contexto de tu presentación
         </h2>
-        <div className="grid gap-gutter md:grid-cols-3">
+        <div className="grid gap-gutter sm:grid-cols-2 lg:grid-cols-3">
           {CONTEXTS.map((ctx) => (
             <Link
               key={ctx.id}

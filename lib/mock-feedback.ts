@@ -1,4 +1,21 @@
-import type { FeedbackItem, FeedbackReport, SessionContext } from "./types";
+import {
+  SCRIPT_REWRITE_CONTEXTS,
+  type FeedbackItem,
+  type FeedbackReport,
+  type SessionContext,
+} from "./types";
+
+const MOCK_RESUMEN: Record<SessionContext, string> = {
+  canto: "Tienes una presencia cálida y afinación estable en las secciones tranquilas. Con más apoyo respiratorio en los agudos y contacto visual sostenido, tu interpretación va a conectar mucho más.",
+  pitch:
+    "Abres con energía y tu propuesta de valor se entiende. Si reduces las muletillas al explicar el modelo de negocio y sostienes la mirada al cierre, tu pitch gana mucha autoridad.",
+  exposicion:
+    "Dominas el tema y tu estructura es clara. Trabajar el ritmo en la parte central y usar más las manos para enfatizar hará tu exposición más memorable.",
+  profesor:
+    "Explicas con calidez y tus ejemplos aterrizan bien los conceptos. Si haces más pausas para verificar comprensión y varías el tono en las ideas clave, tu clase será aún más envolvente.",
+  creador:
+    "Tu autenticidad frente a cámara conecta. Con un gancho más directo en los primeros 3 segundos y un llamado a la acción claro al final, tu retención va a subir mucho.",
+};
 
 /**
  * Respaldo para la demo: se usa cuando falta OPENAI_API_KEY o si el
@@ -25,12 +42,10 @@ export function buildMockReport(
       end: Math.round((i + 1) * segLen * 10) / 10,
       text,
     })),
-    resumen:
-      context === "canto"
-        ? "Tienes una presencia cálida y afinación estable en las secciones tranquilas. Con más apoyo respiratorio en los agudos y contacto visual sostenido, tu interpretación va a conectar mucho más."
-        : context === "pitch"
-          ? "Abres con energía y tu propuesta de valor se entiende. Si reduces las muletillas al explicar el modelo de negocio y sostienes la mirada al cierre, tu pitch gana mucha autoridad."
-          : "Dominas el tema y tu estructura es clara. Trabajar el ritmo en la parte central y usar más las manos para enfatizar hará tu exposición más memorable.",
+    resumen: MOCK_RESUMEN[context],
+    guionMejorado: SCRIPT_REWRITE_CONTEXTS.includes(context)
+      ? "¿Sabías que miles de personas enfrentan este problema cada día? Hola, soy parte del equipo detrás de este proyecto y en un minuto te cuento por qué importa. El problema es real y lo vivimos de cerca; por eso construimos una solución simple, accesible y lista para escalar. Ya está funcionando, y esto es solo el comienzo. Si quieres saber más o sumarte, este es el momento: hablemos."
+      : null,
     items: ([
       {
         inicioSeg: 0.05,

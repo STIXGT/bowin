@@ -1,10 +1,24 @@
-export type SessionContext = "canto" | "pitch" | "exposicion";
+export type SessionContext =
+  | "canto"
+  | "pitch"
+  | "exposicion"
+  | "profesor"
+  | "creador";
 
 export const CONTEXT_LABELS: Record<SessionContext, string> = {
-  canto: "Presentación de canto",
+  canto: "Canto",
   pitch: "Pitch",
   exposicion: "Exposición",
+  profesor: "Profesor",
+  creador: "Creador de contenido",
 };
+
+/** Contextos donde se genera el "guion mejorado" a partir de lo que dijiste */
+export const SCRIPT_REWRITE_CONTEXTS: SessionContext[] = [
+  "pitch",
+  "exposicion",
+  "creador",
+];
 
 export type FeedbackColor = "verde" | "amarillo" | "rojo";
 
@@ -38,6 +52,8 @@ export interface FeedbackReport {
   items: FeedbackItem[];
   /** Transcripción con timestamps para la vista sincronizada */
   transcript?: TranscriptSegment[];
+  /** Reescritura mejorada del discurso (solo en SCRIPT_REWRITE_CONTEXTS) */
+  guionMejorado?: string | null;
   /** true cuando se devolvió el respaldo demo (sin OPENAI_API_KEY o por fallo) */
   demo?: boolean;
   /** Por qué se usó el respaldo (para mostrarlo en la UI y no confundir) */

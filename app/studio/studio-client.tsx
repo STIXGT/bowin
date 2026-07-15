@@ -20,7 +20,11 @@ interface Frame {
 }
 
 const FRAME_COUNT = 8;
-const MAX_FILE_MB = 24; // límite de Whisper: 25MB
+// Normalmente subimos solo el audio en WAV (~2MB/min), así que el video
+// local puede ser grande. El límite duro de Whisper (25MB) solo aplica si
+// la extracción de audio falla y toca subir el video completo.
+const MAX_VIDEO_MB = 80;
+const MAX_UPLOAD_MB = 24;
 
 const COLOR_STYLES: Record<
   FeedbackItem["color"],
@@ -119,6 +123,63 @@ async function extractFrames(url: string, duration: number): Promise<Frame[]> {
     frames.push({ t, dataUrl: canvas.toDataURL("image/jpeg", 0.7) });
   }
   return frames;
+}
+
+/**
+ * Extrae la pista de audio del video como WAV mono a 16kHz (lo que Whisper
+ * necesita). Subir ~2MB/min de audio en vez del video completo evita los
+ * cortes de conexión (ECONNRESET) con archivos grandes.
+ */
+async function extractAudioWav(blob: Blob): Promise<Blob | null> {
+  try {
+    const buf = await blob.arrayBuffer();
+    const AudioCtx =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    const ctx = new AudioCtx();
+    const decoded = await ctx.decodeAudioData(buf);
+    ctx.close();
+    const rate = 16000;
+    const length = Math.ceil(decoded.duration * rate);
+    if (length === 0) return null;
+    const offline = new OfflineAudioContext(1, length, rate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    const rendered = await offline.startRendering();
+    return encodeWav(rendered);
+  } catch {
+    return null; // el llamador sube el video completo como plan B
+  }
+}
+
+function encodeWav(buffer: AudioBuffer): Blob {
+  const samples = buffer.getChannelData(0);
+  const rate = buffer.sampleRate;
+  const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true); // 16 bits
+  writeStr(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([view], { type: "audio/wav" });
 }
 
 /** Decodifica el audio del video y devuelve picos normalizados para la forma de onda. */
@@ -230,9 +291,9 @@ export function StudioClient({
 
   const acceptVideo = useCallback(async (blob: Blob) => {
     setError(null);
-    if (blob.size > MAX_FILE_MB * 1024 * 1024) {
+    if (blob.size > MAX_VIDEO_MB * 1024 * 1024) {
       setError(
-        `El video pesa más de ${MAX_FILE_MB}MB. Graba o recorta un clip más corto (ideal: menos de 2 minutos).`,
+        `El video pesa más de ${MAX_VIDEO_MB}MB. Graba o recorta un clip más corto (ideal: menos de 2 minutos).`,
       );
       return;
     }
@@ -255,7 +316,12 @@ export function StudioClient({
       stopStream(); // suelta cualquier stream anterior antes de pedir uno nuevo
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: 1280, height: 720 },
-        audio: true,
+        // Audio más limpio = transcripción más precisa.
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
       });
       streamRef.current = stream;
       setElapsed(0);
@@ -319,10 +385,22 @@ export function StudioClient({
     try {
       const frames = await extractFrames(videoUrl, duration);
       const fd = new FormData();
-      fd.append(
-        "video",
-        new File([videoBlob], "presentacion.webm", { type: videoBlob.type }),
-      );
+      const wav = await extractAudioWav(videoBlob);
+      if (wav) {
+        fd.append("audio", new File([wav], "audio.wav", { type: "audio/wav" }));
+      } else {
+        if (videoBlob.size > MAX_UPLOAD_MB * 1024 * 1024) {
+          setError(
+            `No se pudo extraer el audio y el video supera los ${MAX_UPLOAD_MB}MB que acepta la transcripción. Prueba con un clip más corto.`,
+          );
+          setPhase("input");
+          return;
+        }
+        fd.append(
+          "video",
+          new File([videoBlob], "presentacion.webm", { type: videoBlob.type }),
+        );
+      }
       fd.append("frames", JSON.stringify(frames));
       fd.append("contexto", contexto);
       fd.append("duracion", String(duration));
@@ -508,7 +586,7 @@ function InputView({
         </p>
       </div>
 
-      <div className="flex gap-2 rounded-full border border-line bg-card p-1 shadow-card">
+      <div className="flex max-w-full flex-wrap justify-center gap-1.5 rounded-2xl border border-line bg-card p-1.5 shadow-card">
         {(Object.keys(CONTEXT_LABELS) as SessionContext[]).map((c) => (
           <button
             key={c}
@@ -678,19 +756,42 @@ function ReportView({
             />
           </div>
 
-          {/* Forma de onda + línea de tiempo con feedback por colores */}
-          <div className="rounded-xl border border-line bg-card px-5 pb-5 pt-5 shadow-card">
-            {peaks && (
-              <Waveform
-                peaks={peaks}
-                progress={duration > 0 ? currentTime / duration : 0}
-                onSeek={(ratio) => seekTo(ratio * duration)}
-              />
-            )}
+          {/* Línea de tiempo estilo estudio: onda + playhead + marcadores */}
+          <div className="rounded-xl border border-line bg-card p-5 shadow-card">
+            <div className="flex items-center justify-between pb-4">
+              <span className="text-xs font-medium uppercase tracking-wide text-ink-soft">
+                Línea de tiempo
+              </span>
+              <span className="font-mono text-xs tabular-nums text-ink">
+                {formatTime(currentTime)}
+                <span className="text-ink-soft/50"> / {formatTime(duration)}</span>
+              </span>
+            </div>
 
-            <div className="relative mt-4 h-2 rounded-full bg-line">
+            <div className="relative">
+              {peaks ? (
+                <Waveform
+                  peaks={peaks}
+                  progress={duration > 0 ? currentTime / duration : 0}
+                  onSeek={(ratio) => seekTo(ratio * duration)}
+                />
+              ) : (
+                <div className="h-16 rounded-md bg-surface" />
+              )}
               <div
-                className="absolute h-2 rounded-full bg-gradient-to-r from-primary to-secondary"
+                className="pointer-events-none absolute inset-y-0 w-px bg-ink"
+                style={{
+                  left: `${Math.min((currentTime / duration) * 100, 100)}%`,
+                }}
+              >
+                <div className="absolute -top-1 left-1/2 size-2 -translate-x-1/2 rounded-full bg-ink" />
+              </div>
+            </div>
+
+            <div className="relative mt-4 h-5">
+              <div className="absolute top-1/2 h-px w-full -translate-y-1/2 bg-line" />
+              <div
+                className="absolute top-1/2 h-px -translate-y-1/2 bg-ink/40"
                 style={{
                   width: `${Math.min((currentTime / duration) * 100, 100)}%`,
                 }}
@@ -700,40 +801,39 @@ function ReportView({
                   key={idx}
                   onClick={() => seekTo(item.inicioSeg, item)}
                   title={`${formatTime(item.inicioSeg)} — ${item.titulo}`}
-                  className={`absolute top-1/2 size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-card transition hover:scale-150 ${COLOR_STYLES[item.color].dot} ${selected === item ? "scale-150 ring-2 ring-primary/40" : ""}`}
+                  className={`absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full transition hover:scale-150 ${COLOR_STYLES[item.color].dot} ${selected === item ? "scale-150 ring-4 ring-ink/10" : ""}`}
                   style={{
-                    left: `${Math.min(Math.max((item.inicioSeg / duration) * 100, 1.5), 98.5)}%`,
+                    left: `${Math.min(Math.max((item.inicioSeg / duration) * 100, 1), 99)}%`,
                   }}
                 />
               ))}
             </div>
-            <div className="mt-2 flex justify-between text-xs text-ink-soft">
-              <span>{formatTime(currentTime)}</span>
-              <span>{formatTime(duration)}</span>
-            </div>
 
             {selected && (
-              <div
-                className={`mt-4 rounded-lg border-2 bg-surface p-4 transition-all ${COLOR_STYLES[selected.color].border}`}
-              >
-                <div className="flex flex-wrap items-center gap-2 pb-2">
-                  <span
-                    className={`flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${COLOR_STYLES[selected.color].badge}`}
-                  >
-                    {COLOR_STYLES[selected.color].icon}{" "}
-                    {COLOR_STYLES[selected.color].label}
-                  </span>
-                  <span className="rounded-full bg-primary-soft px-2.5 py-0.5 text-xs font-medium text-primary-strong">
-                    {CATEGORY_LABELS[selected.categoria]}
-                  </span>
-                  <span className="text-xs text-ink-soft">
-                    min {formatTime(selected.inicioSeg)}
-                  </span>
+              <div className="mt-4 flex gap-3 rounded-lg bg-surface p-4 transition-all">
+                <span
+                  className={`w-1 shrink-0 self-stretch rounded-full ${COLOR_STYLES[selected.color].dot}`}
+                />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 pb-1.5">
+                    <span
+                      className={`flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${COLOR_STYLES[selected.color].badge}`}
+                    >
+                      {COLOR_STYLES[selected.color].icon}{" "}
+                      {COLOR_STYLES[selected.color].label}
+                    </span>
+                    <span className="text-xs font-medium text-ink-soft">
+                      {CATEGORY_LABELS[selected.categoria]}
+                    </span>
+                    <span className="font-mono text-xs tabular-nums text-ink-soft">
+                      {formatTime(selected.inicioSeg)}
+                    </span>
+                  </div>
+                  <p className="font-semibold">{selected.titulo}</p>
+                  <p className="pt-1 text-sm leading-6 text-ink-soft">
+                    {selected.tip}
+                  </p>
                 </div>
-                <p className="font-semibold">{selected.titulo}</p>
-                <p className="pt-1 text-sm leading-6 text-ink-soft">
-                  {selected.tip}
-                </p>
               </div>
             )}
           </div>
@@ -742,6 +842,7 @@ function ReportView({
             <TranscriptPanel
               segments={report.transcript}
               currentTime={currentTime}
+              duration={duration}
               onSeek={(t) => seekTo(t)}
             />
           )}
@@ -761,9 +862,51 @@ function ReportView({
             selected={selected}
             onSelect={(item) => seekTo(item.inicioSeg, item)}
           />
+          {report.guionMejorado && <ScriptCard text={report.guionMejorado} />}
         </div>
       </div>
     </section>
+  );
+}
+
+function ScriptCard({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // sin permiso de clipboard: el usuario puede seleccionar el texto
+    }
+  };
+
+  return (
+    <div className="flex flex-col rounded-xl border border-line bg-card p-5 shadow-card">
+      <div className="flex items-center justify-between pb-1">
+        <h2 className="text-sm font-medium uppercase tracking-wide text-ink-soft">
+          ✨ Tu guion, mejorado
+        </h2>
+        <button
+          onClick={copy}
+          className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+            copied
+              ? "bg-success-soft text-success"
+              : "bg-primary-soft text-primary-strong hover:bg-secondary-soft hover:text-secondary-strong"
+          }`}
+        >
+          {copied ? "✓ Copiado" : "Copiar"}
+        </button>
+      </div>
+      <p className="pb-3 text-xs text-ink-soft">
+        Reescrito a partir de lo que dijiste, aplicando el feedback. Léelo en
+        voz alta en tu próxima práctica.
+      </p>
+      <div className="max-h-72 overflow-y-auto rounded-lg bg-surface p-4">
+        <p className="whitespace-pre-wrap text-[15px] leading-7">{text}</p>
+      </div>
+    </div>
   );
 }
 
@@ -828,10 +971,12 @@ function Waveform({
 function TranscriptPanel({
   segments,
   currentTime,
+  duration,
   onSeek,
 }: {
   segments: TranscriptSegment[];
   currentTime: number;
+  duration: number;
   onSeek: (time: number) => void;
 }) {
   const activeRef = useRef<HTMLButtonElement>(null);
@@ -856,26 +1001,26 @@ function TranscriptPanel({
   return (
     <div className="rounded-xl border border-line bg-card p-5 shadow-card">
       <div className="flex items-center justify-between pb-3">
-        <h2 className="text-sm font-medium uppercase tracking-wide text-ink-soft">
-          Transcripción de tu audio
+        <h2 className="text-xs font-medium uppercase tracking-wide text-ink-soft">
+          Transcripción
         </h2>
-        <span className="rounded-full bg-primary-soft px-2.5 py-0.5 text-xs font-medium text-primary-strong">
-          sigue al video
+        <span className="font-mono text-xs tabular-nums text-ink-soft">
+          {formatTime(Math.min(currentTime, duration))} · sigue al video
         </span>
       </div>
-      <div className="max-h-56 overflow-y-auto pr-2 leading-8">
+      <div className="max-h-60 overflow-y-auto pr-2 text-[15px] leading-8">
         {segments.map((seg, idx) => (
           <button
             key={idx}
             ref={idx === activeIdx ? activeRef : undefined}
             onClick={() => onSeek(seg.start + 0.01)}
             title={formatTime(seg.start)}
-            className={`mr-1 inline rounded-md px-1 py-0.5 text-left text-[15px] transition ${
+            className={`mr-1.5 inline rounded-md px-1 py-0.5 text-left transition-colors duration-200 ${
               idx === activeIdx
-                ? "bg-gradient-to-r from-primary to-secondary font-medium text-white"
+                ? "bg-ink font-medium text-white"
                 : idx < activeIdx
-                  ? "text-ink hover:bg-primary-soft"
-                  : "text-ink-soft/70 hover:bg-primary-soft hover:text-ink"
+                  ? "text-ink hover:bg-line/70"
+                  : "text-ink/30 hover:bg-line/70 hover:text-ink/60"
             }`}
           >
             {seg.text.trim()}

@@ -1,4 +1,9 @@
 import { buildMockReport } from "@/lib/mock-feedback";
+import {
+  buildCoachSystemPrompt,
+  buildTranscriptFixPrompt,
+  WHISPER_PROMPTS,
+} from "@/lib/prompts";
 import type {
   FeedbackReport,
   SessionContext,
@@ -12,24 +17,23 @@ interface Frame {
   dataUrl: string;
 }
 
-const CONTEXT_CRITERIA: Record<SessionContext, string> = {
-  canto: `Contexto: PRESENTACIÓN DE CANTO. Evalúa: afinación y apoyo respiratorio percibidos en la voz, interpretación emocional, presencia escénica, conexión con la cámara/audiencia, uso del cuerpo acorde a la canción. Moverse con la música es POSITIVO. Las pausas dramáticas son POSITIVAS. No penalices la ausencia de "contenido argumentativo": la letra es la canción.`,
-  pitch: `Contexto: PITCH (de negocio/proyecto). Evalúa: claridad de la propuesta de valor, estructura (problema → solución → cierre), seguridad y convicción en la voz, muletillas, ritmo, contacto visual, gestos que refuercen los números o ideas clave. Divagar o no llegar a un "ask" claro es GRAVE. La energía alta es POSITIVA.`,
-  exposicion: `Contexto: EXPOSICIÓN (académica/profesional). Evalúa: dominio del tema, estructura y transiciones entre ideas, claridad al explicar, ritmo y pausas, muletillas, postura, contacto visual, apoyo gestual. Leer de forma evidente o perder el hilo es GRAVE. Un tono didáctico y ejemplos concretos son POSITIVOS.`,
-};
-
 const REPORT_SCHEMA = {
   name: "feedback_report",
   strict: true,
   schema: {
     type: "object",
     additionalProperties: false,
-    required: ["resumen", "items"],
+    required: ["resumen", "items", "guionMejorado"],
     properties: {
       resumen: {
         type: "string",
         description:
           "Resumen motivador de 2-3 frases: empieza por la fortaleza principal, luego la mejora de mayor impacto.",
+      },
+      guionMejorado: {
+        type: ["string", "null"],
+        description:
+          "Reescritura completa y mejorada del discurso, lista para leerse en voz alta. Solo si las reglas del sistema lo piden; si no, null.",
       },
       items: {
         type: "array",
@@ -73,7 +77,8 @@ const REPORT_SCHEMA = {
 
 export async function POST(request: Request) {
   const formData = await request.formData();
-  const video = formData.get("video");
+  // El cliente manda "audio" (WAV liviano) o, como plan B, el video completo.
+  const media = formData.get("audio") ?? formData.get("video");
   const contexto = (formData.get("contexto") as SessionContext) || "exposicion";
   const duracion = Number(formData.get("duracion")) || 60;
   const frames: Frame[] = JSON.parse(
@@ -82,18 +87,19 @@ export async function POST(request: Request) {
 
   const apiKey = process.env.OPENAI_API_KEY;
 
-  if (!apiKey || !(video instanceof File)) {
+  if (!apiKey || !(media instanceof File)) {
     // Modo demo: sin key igual se puede demostrar el flujo completo.
     await new Promise((r) => setTimeout(r, 2500));
     const report = buildMockReport(contexto, duracion);
     report.demoReason = !apiKey
       ? "Falta OPENAI_API_KEY en .env.local"
-      : "No llegó el archivo de video";
+      : "No llegó el audio/video";
     return Response.json(report);
   }
 
   try {
-    const transcript = await transcribe(video, apiKey);
+    let transcript = await transcribe(media, contexto, apiKey);
+    transcript = await fixTranscript(transcript, contexto, apiKey);
     const report = await synthesize(
       { transcript, frames, contexto, duracion },
       apiKey,
@@ -109,21 +115,57 @@ export async function POST(request: Request) {
   }
 }
 
+/**
+ * Reintenta ante errores transitorios de red (ECONNRESET, timeouts) y 5xx.
+ * Los 4xx no se reintentan: son errores reales (key inválida, archivo malo).
+ */
+async function fetchWithRetry(
+  makeRequest: () => Promise<Response>,
+  label: string,
+  tries = 3,
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= tries; attempt++) {
+    try {
+      const res = await makeRequest();
+      if (res.ok || (res.status < 500 && res.status !== 429)) return res;
+      lastError = new Error(`${label}: HTTP ${res.status}`);
+    } catch (error) {
+      lastError = error;
+      console.warn(`[analyze] ${label} intento ${attempt}/${tries} falló:`, error);
+    }
+    if (attempt < tries) {
+      await new Promise((r) => setTimeout(r, 1500 * attempt));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
 async function transcribe(
-  video: File,
+  media: File,
+  contexto: SessionContext,
   apiKey: string,
 ): Promise<TranscriptSegment[]> {
   const fd = new FormData();
-  fd.append("file", video, video.name || "video.webm");
+  fd.append("file", media, media.name || "audio.wav");
+  // whisper-1 es el único modelo de OpenAI que devuelve timestamps por
+  // segmento (verbose_json), necesarios para la línea de tiempo y el karaoke.
+  // La precisión de palabras se compensa con el prompt de dominio + fixTranscript.
   fd.append("model", "whisper-1");
   fd.append("response_format", "verbose_json");
   fd.append("language", "es");
+  fd.append("temperature", "0");
+  fd.append("prompt", WHISPER_PROMPTS[contexto]);
 
-  const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}` },
-    body: fd,
-  });
+  const res = await fetchWithRetry(
+    () =>
+      fetch("https://api.openai.com/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: fd,
+      }),
+    "transcripción",
+  );
   if (!res.ok) {
     throw new Error(`Transcripción falló (${res.status}): ${await res.text()}`);
   }
@@ -135,6 +177,72 @@ async function transcribe(
       text: s.text,
     }),
   );
+}
+
+/**
+ * Pule errores de reconocimiento de Whisper con GPT-4o-mini sin tocar los
+ * timestamps. Si algo falla, devuelve la transcripción original: este paso
+ * nunca debe tumbar el pipeline.
+ */
+async function fixTranscript(
+  transcript: TranscriptSegment[],
+  contexto: SessionContext,
+  apiKey: string,
+): Promise<TranscriptSegment[]> {
+  if (transcript.length === 0) return transcript;
+  try {
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "gpt-4o-mini",
+        temperature: 0,
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "transcript_fix",
+            strict: true,
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              required: ["textos"],
+              properties: {
+                textos: {
+                  type: "array",
+                  description:
+                    "Los textos corregidos, en el mismo orden y misma cantidad que los segmentos recibidos.",
+                  items: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+        messages: [
+          { role: "system", content: buildTranscriptFixPrompt(contexto) },
+          {
+            role: "user",
+            content: transcript
+              .map((s, i) => `${i + 1}. ${s.text.trim()}`)
+              .join("\n"),
+          },
+        ],
+      }),
+    });
+    if (!res.ok) return transcript;
+    const data = await res.json();
+    const raw = data.choices?.[0]?.message?.content;
+    if (!raw) return transcript;
+    const { textos } = JSON.parse(raw) as { textos: string[] };
+    if (!Array.isArray(textos) || textos.length !== transcript.length) {
+      return transcript;
+    }
+    return transcript.map((s, i) => ({ ...s, text: textos[i] }));
+  } catch {
+    return transcript;
+  }
 }
 
 async function synthesize(
@@ -176,35 +284,28 @@ async function synthesize(
     });
   }
 
-  const res = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "gpt-4o",
-      temperature: 0.4,
-      response_format: { type: "json_schema", json_schema: REPORT_SCHEMA },
-      messages: [
-        {
-          role: "system",
-          content: `Eres un coach experto en puesta en escena. Analizas la presentación de una persona combinando su transcripción (voz y contenido) con fotogramas del video (lenguaje corporal y escena).
-
-${CONTEXT_CRITERIA[contexto]}
-
-REGLAS DEL FEEDBACK (no negociables):
-1. Empieza SIEMPRE reconociendo fortalezas: incluye al menos 2 items verdes con timestamps reales.
-2. Máximo 3 mejoras en total (amarillos + rojos). Elige solo las de mayor impacto; no abrumes.
-3. Rojo se reserva para errores GRAVES en este contexto específico; si dudas, usa amarillo.
-4. Cada tip debe ser accionable: algo concreto que la persona pueda practicar mañana.
-5. Todos los inicioSeg deben estar entre 0 y la duración del video.
-6. Habla en segunda persona, en español, con calidez y respeto. Nunca humilles.`,
-        },
-        { role: "user", content: userContent },
-      ],
-    }),
+  const synthesisBody = JSON.stringify({
+    model: "gpt-4o",
+    temperature: 0.4,
+    response_format: { type: "json_schema", json_schema: REPORT_SCHEMA },
+    messages: [
+      { role: "system", content: buildCoachSystemPrompt(contexto) },
+      { role: "user", content: userContent },
+    ],
   });
+
+  const res = await fetchWithRetry(
+    () =>
+      fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: synthesisBody,
+      }),
+    "síntesis",
+  );
 
   if (!res.ok) {
     throw new Error(`Síntesis falló (${res.status}): ${await res.text()}`);

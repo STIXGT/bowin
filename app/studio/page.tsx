@@ -1,7 +1,13 @@
 import type { SessionContext } from "@/lib/types";
 import { StudioClient } from "./studio-client";
 
-const VALID_CONTEXTS = ["canto", "pitch", "exposicion"] as const;
+const VALID_CONTEXTS = [
+  "canto",
+  "pitch",
+  "exposicion",
+  "profesor",
+  "creador",
+] as const;
 
 export default async function StudioPage({
   searchParams,
