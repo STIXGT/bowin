@@ -2,6 +2,12 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createClient } from "@/lib/supabase/client";
+import {
+  extensionForVideo,
+  MEDIA_BUCKET,
+  uploadMedia,
+} from "@/lib/supabase/upload";
 import {
   CATEGORY_LABELS,
   CONTEXT_LABELS,
@@ -184,13 +190,14 @@ function encodeWav(buffer: AudioBuffer): Blob {
 
 /** Decodifica el audio del video y devuelve picos normalizados para la forma de onda. */
 function useWaveform(blob: Blob | null, bars = 160) {
-  const [peaks, setPeaks] = useState<number[] | null>(null);
+  const [waveform, setWaveform] = useState<{
+    source: Blob;
+    bars: number;
+    peaks: number[];
+  } | null>(null);
 
   useEffect(() => {
-    if (!blob) {
-      setPeaks(null);
-      return;
-    }
+    if (!blob) return;
     let cancelled = false;
     (async () => {
       try {
@@ -214,9 +221,15 @@ function useWaveform(blob: Blob | null, bars = 160) {
           raw.push(max);
         }
         const top = Math.max(...raw, 0.01);
-        if (!cancelled) setPeaks(raw.map((v) => Math.max(v / top, 0.06)));
+        if (!cancelled) {
+          setWaveform({
+            source: blob,
+            bars,
+            peaks: raw.map((v) => Math.max(v / top, 0.06)),
+          });
+        }
       } catch {
-        if (!cancelled) setPeaks(null); // sin onda, el resto de la UI sigue
+        if (!cancelled) setWaveform(null); // sin onda, el resto de la UI sigue
       }
     })();
     return () => {
@@ -224,7 +237,9 @@ function useWaveform(blob: Blob | null, bars = 160) {
     };
   }, [blob, bars]);
 
-  return peaks;
+  return waveform?.source === blob && waveform.bars === bars
+    ? waveform.peaks
+    : null;
 }
 
 export function StudioClient({
@@ -249,7 +264,6 @@ export function StudioClient({
 
   useEffect(() => {
     if (phase !== "analyzing") return;
-    setLoaderStep(0);
     const id = setInterval(
       () => setLoaderStep((s) => Math.min(s + 1, LOADER_STEPS.length - 1)),
       3200,
@@ -380,27 +394,70 @@ export function StudioClient({
 
   const analyze = useCallback(async () => {
     if (!videoBlob || !videoUrl) return;
+    setLoaderStep(0);
     setPhase("analyzing");
     setError(null);
+    let sessionId: string | null = null;
+    let videoPath: string | null = null;
+    let analysisPath: string | null = null;
+    let sessionCreated = false;
+    const supabase = createClient();
+
     try {
       const frames = await extractFrames(videoUrl, duration);
-      const fd = new FormData();
       const wav = await extractAudioWav(videoBlob);
-      if (wav) {
-        fd.append("audio", new File([wav], "audio.wav", { type: "audio/wav" }));
-      } else {
-        if (videoBlob.size > MAX_UPLOAD_MB * 1024 * 1024) {
-          setError(
-            `No se pudo extraer el audio y el video supera los ${MAX_UPLOAD_MB}MB que acepta la transcripción. Prueba con un clip más corto.`,
-          );
-          setPhase("input");
-          return;
-        }
-        fd.append(
-          "video",
-          new File([videoBlob], "presentacion.webm", { type: videoBlob.type }),
+      const media = wav
+        ? new File([wav], "audio.wav", { type: "audio/wav" })
+        : new File([videoBlob], "presentacion.webm", {
+            type: videoBlob.type || "video/webm",
+          });
+
+      if (media.size > MAX_UPLOAD_MB * 1024 * 1024) {
+        throw new Error(
+          `El archivo para transcribir supera los ${MAX_UPLOAD_MB}MB permitidos. Prueba con un clip más corto.`,
         );
       }
+
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+      if (userError || !user) {
+        throw new Error("Tu sesión expiró. Vuelve a iniciar sesión.");
+      }
+
+      sessionId = crypto.randomUUID();
+      const videoType = videoBlob.type || "video/webm";
+      videoPath = `${user.id}/${sessionId}/video.${extensionForVideo(videoType)}`;
+      const storedVideo = new File([videoBlob], videoPath.split("/").at(-1)!, {
+        type: videoType,
+      });
+      await uploadMedia(storedVideo, videoPath);
+
+      const { error: insertError } = await supabase
+        .from("analysis_sessions")
+        .insert({
+          id: sessionId,
+          user_id: user.id,
+          context: contexto,
+          title: CONTEXT_LABELS[contexto],
+          status: "processing",
+          duration_seconds: duration,
+          video_path: videoPath,
+        });
+      if (insertError) throw insertError;
+      sessionCreated = true;
+
+      analysisPath = videoPath;
+      if (wav) {
+        analysisPath = `${user.id}/${sessionId}/audio.wav`;
+        await uploadMedia(media, analysisPath);
+      }
+
+      const fd = new FormData();
+      fd.append("sessionId", sessionId);
+      fd.append("mediaPath", analysisPath);
+      fd.append("cleanupMedia", String(analysisPath !== videoPath));
       fd.append("frames", JSON.stringify(frames));
       fd.append("contexto", contexto);
       fd.append("duracion", String(duration));
@@ -411,10 +468,21 @@ export function StudioClient({
       setPhase("report");
     } catch (e) {
       console.error(e);
-      setError(
-        "Algo falló durante el análisis. Revisa tu conexión e inténtalo de nuevo.",
-      );
+      if (sessionCreated && sessionId) {
+        await supabase
+          .from("analysis_sessions")
+          .update({ status: "failed", updated_at: new Date().toISOString() })
+          .eq("id", sessionId);
+      }
+      setError(e instanceof Error ? e.message : "Algo falló durante el análisis.");
       setPhase("input");
+    } finally {
+      if (analysisPath && analysisPath !== videoPath) {
+        await supabase.storage.from(MEDIA_BUCKET).remove([analysisPath]);
+      }
+      if (!sessionCreated && videoPath) {
+        await supabase.storage.from(MEDIA_BUCKET).remove([videoPath]);
+      }
     }
   }, [videoBlob, videoUrl, duration, contexto]);
 
@@ -431,14 +499,24 @@ export function StudioClient({
     <main className="mx-auto flex w-full max-w-shell flex-1 flex-col px-4 md:px-10">
       <header className="flex items-center justify-between py-6">
         <Link
-          href="/"
+          href="/sessions"
           className="text-headline bg-gradient-to-r from-primary to-secondary bg-clip-text text-transparent"
         >
           Bowin
         </Link>
-        <span className="rounded-full bg-secondary-soft px-4 py-1.5 text-sm font-medium text-secondary-strong">
-          {CONTEXT_LABELS[contexto]}
-        </span>
+        <div className="flex items-center gap-3">
+          <span className="rounded-full bg-secondary-soft px-4 py-1.5 text-sm font-medium text-secondary-strong">
+            {CONTEXT_LABELS[contexto]}
+          </span>
+          <form action="/auth/signout" method="post">
+            <button
+              type="submit"
+              className="rounded-full border border-line bg-card px-4 py-1.5 text-sm font-medium text-ink-soft transition hover:border-primary hover:text-primary"
+            >
+              Salir
+            </button>
+          </form>
+        </div>
       </header>
 
       {phase === "input" && (
@@ -672,7 +750,7 @@ function InputView({
   );
 }
 
-function ReportView({
+export function ReportView({
   report,
   videoUrl,
   videoBlob,

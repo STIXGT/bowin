@@ -9,8 +9,12 @@ import type {
   SessionContext,
   TranscriptSegment,
 } from "@/lib/types";
+import { createClient } from "@/lib/supabase/server";
 
 export const maxDuration = 120;
+
+const MAX_MEDIA_BYTES = 24 * 1024 * 1024;
+const MEDIA_BUCKET = "bowin-media";
 
 interface Frame {
   t: number;
@@ -76,9 +80,16 @@ const REPORT_SCHEMA = {
 } as const;
 
 export async function POST(request: Request) {
+  const supabase = await createClient();
+  const { data } = await supabase.auth.getClaims();
+  if (!data?.claims) {
+    return Response.json({ error: "Debes iniciar sesión" }, { status: 401 });
+  }
+
   const formData = await request.formData();
-  // El cliente manda "audio" (WAV liviano) o, como plan B, el video completo.
-  const media = formData.get("audio") ?? formData.get("video");
+  const sessionId = formData.get("sessionId");
+  const mediaPath = formData.get("mediaPath");
+  const cleanupMedia = formData.get("cleanupMedia") === "true";
   const contexto = (formData.get("contexto") as SessionContext) || "exposicion";
   const duracion = Number(formData.get("duracion")) || 60;
   const frames: Frame[] = JSON.parse(
@@ -86,18 +97,53 @@ export async function POST(request: Request) {
   );
 
   const apiKey = process.env.OPENAI_API_KEY;
+  const userId = String(data.claims.sub);
 
-  if (!apiKey || !(media instanceof File)) {
-    // Modo demo: sin key igual se puede demostrar el flujo completo.
-    await new Promise((r) => setTimeout(r, 2500));
-    const report = buildMockReport(contexto, duracion);
-    report.demoReason = !apiKey
-      ? "Falta OPENAI_API_KEY en .env.local"
-      : "No llegó el audio/video";
-    return Response.json(report);
+  if (
+    typeof sessionId !== "string" ||
+    typeof mediaPath !== "string" ||
+    !mediaPath.startsWith(`${userId}/${sessionId}/`) ||
+    mediaPath.includes("..")
+  ) {
+    return Response.json({ error: "Sesión o archivo no válido" }, { status: 400 });
+  }
+
+  async function saveReport(report: FeedbackReport) {
+    const { error } = await supabase
+      .from("analysis_sessions")
+      .update({
+        report,
+        status: "completed",
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", sessionId);
+    if (error) console.error("[analyze] no se pudo guardar el reporte:", error);
   }
 
   try {
+    if (!apiKey) {
+      // Modo demo: sin key igual se puede demostrar el flujo completo.
+      await new Promise((r) => setTimeout(r, 2500));
+      const report = buildMockReport(contexto, duracion);
+      report.demoReason = "Falta OPENAI_API_KEY en .env.local";
+      await saveReport(report);
+      return Response.json(report);
+    }
+
+    const { data: stored, error: downloadError } = await supabase.storage
+      .from(MEDIA_BUCKET)
+      .download(mediaPath);
+    if (downloadError || !stored) {
+      throw new Error(downloadError?.message ?? "No se encontró el archivo");
+    }
+    if (stored.size > MAX_MEDIA_BYTES) {
+      throw new Error("El archivo para transcribir supera los 24MB permitidos");
+    }
+
+    const media = new File([stored], mediaPath.split("/").pop() ?? "audio.wav", {
+      type: stored.type,
+    });
+
     let transcript = await transcribe(media, contexto, apiKey);
     transcript = await fixTranscript(transcript, contexto, apiKey);
     const report = await synthesize(
@@ -105,13 +151,20 @@ export async function POST(request: Request) {
       apiKey,
     );
     report.transcript = transcript;
+    await saveReport(report);
     return Response.json(report);
   } catch (error) {
     console.error("[analyze] pipeline falló, usando respaldo:", error);
     const report = buildMockReport(contexto, duracion);
     report.demoReason =
       error instanceof Error ? error.message : "Fallo desconocido del pipeline";
+    await saveReport(report);
     return Response.json(report);
+  } finally {
+    if (cleanupMedia) {
+      const { error } = await supabase.storage.from(MEDIA_BUCKET).remove([mediaPath]);
+      if (error) console.warn("[analyze] no se pudo borrar el audio temporal:", error);
+    }
   }
 }
 

@@ -59,3 +59,16 @@ export interface FeedbackReport {
   /** Por qué se usó el respaldo (para mostrarlo en la UI y no confundir) */
   demoReason?: string;
 }
+
+export interface AnalysisSession {
+  id: string;
+  user_id: string;
+  context: SessionContext;
+  title: string | null;
+  status: "processing" | "completed" | "failed";
+  duration_seconds: number;
+  video_path: string;
+  report: FeedbackReport | null;
+  created_at: string;
+  updated_at: string;
+}
